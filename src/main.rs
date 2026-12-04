@@ -10,7 +10,9 @@
 //!  3. verify the quote offline with `echeck` (report data = SHA-256 of the
 //!     certificate key, quote signature, PCK chain up to Intel's SGX root CA).
 //!     No request is sent to Intel, so the caller's IP is not exposed;
-//!  4. send `GET /pubkey` on that same session to read the WireGuard key.
+//!  4. check the quote's MRENCLAVE against vp.net's published list of
+//!     acceptable enclaves (or a value pinned on the command line);
+//!  5. send `GET /pubkey` on that same session to read the WireGuard key.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -26,6 +28,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::Deserialize;
 
 const DEFAULT_LIST: &str = "https://serverlist.vp.net/vpninfo/servers-beta/v6";
+const DEFAULT_ENCLAVES: &str = "https://serverlist.vp.net/vpninfo/enclaves/v1";
 
 #[derive(Parser)]
 #[command(about = "Verify the SGX attestation of vp.net WireGuard servers")]
@@ -33,7 +36,10 @@ struct Args {
     /// Server list URL
     #[arg(long, default_value = DEFAULT_LIST)]
     list: String,
-    /// Expected MRENCLAVE (64 hex chars); servers with another value fail
+    /// List of acceptable enclaves (MRENCLAVE values with a status)
+    #[arg(long, default_value = DEFAULT_ENCLAVES)]
+    enclaves: String,
+    /// Expected MRENCLAVE (64 hex chars); replaces the enclave list
     #[arg(long, value_parser = parse_hash)]
     mrenclave: Option<[u8; 32]>,
     /// Expected MRSIGNER (64 hex chars); servers with another value fail
@@ -75,6 +81,15 @@ struct Region {
     servers: BTreeMap<String, Vec<Server>>,
 }
 
+#[derive(Deserialize)]
+struct Enclave {
+    mr_enclave: String,
+    status: String,
+}
+
+/// MRENCLAVE (hex, lowercase) -> status ("valid", "expired", ...).
+type EnclaveList = BTreeMap<String, String>;
+
 #[derive(Deserialize, Clone)]
 struct Server {
     ip: String,
@@ -112,6 +127,18 @@ fn main() {
     let args = Args::parse();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
+    let enclaves = if args.mrenclave.is_some() {
+        EnclaveList::new()
+    } else {
+        match fetch_enclaves(&args.enclaves) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("error: cannot load enclave list: {e}");
+                std::process::exit(2);
+            }
+        }
+    };
+
     let targets = match fetch_targets(&args) {
         Ok(t) => t,
         Err(e) => {
@@ -132,7 +159,7 @@ fn main() {
             s.spawn(|| {
                 loop {
                     let Some((i, t)) = queue.lock().unwrap().pop() else { break };
-                    let o = check(&t, &args);
+                    let o = check(&t, &args, &enclaves);
                     results.lock().unwrap().push((i, o));
                 }
             });
@@ -175,29 +202,35 @@ fn main() {
     if by_enclave.len() > 1 {
         eprintln!("warning: servers run different enclave builds");
     }
-    if args.mrenclave.is_none() && args.mrsigner.is_none() {
-        eprintln!(
-            "note: no --mrenclave/--mrsigner given; the quotes are genuine SGX, \
-             but compare the measurements above with a reproducible build of the enclave"
-        );
-    }
     std::process::exit(if failed == 0 { 0 } else { 1 });
 }
 
-fn fetch_targets(args: &Args) -> Result<Vec<Target>, String> {
-    let body = ureq::get(&args.list)
+/// Fetch a vp.net list document. The body is a JSON value followed by a
+/// detached signature block; only the JSON value is parsed.
+fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    let body = ureq::get(url)
         .call()
         .map_err(|e| e.to_string())?
         .body_mut()
         .read_to_string()
         .map_err(|e| e.to_string())?;
-    // The body is a JSON document followed by a detached signature block;
-    // read only the first JSON value.
-    let list: ServerList = serde_json::Deserializer::from_str(&body)
+    serde_json::Deserializer::from_str(&body)
         .into_iter()
         .next()
-        .ok_or("empty server list")?
-        .map_err(|e| e.to_string())?;
+        .ok_or("empty document")?
+        .map_err(|e| e.to_string())
+}
+
+fn fetch_enclaves(url: &str) -> Result<EnclaveList, String> {
+    let list: Vec<Enclave> = fetch_json(url)?;
+    if list.is_empty() {
+        return Err("no enclaves listed".into());
+    }
+    Ok(list.into_iter().map(|e| (e.mr_enclave.to_lowercase(), e.status)).collect())
+}
+
+fn fetch_targets(args: &Args) -> Result<Vec<Target>, String> {
+    let list: ServerList = fetch_json(&args.list)?;
 
     let filter = args.filter.as_ref().map(|f| f.to_lowercase());
     let mut out = Vec::new();
@@ -223,7 +256,7 @@ fn fetch_targets(args: &Args) -> Result<Vec<Target>, String> {
     Ok(out)
 }
 
-fn check(t: &Target, args: &Args) -> Outcome {
+fn check(t: &Target, args: &Args, enclaves: &EnclaveList) -> Outcome {
     let mut o = Outcome {
         region: t.region.clone(),
         country: t.country.clone(),
@@ -237,7 +270,7 @@ fn check(t: &Target, args: &Args) -> Outcome {
         isv_svn: None,
         wg_pubkey: None,
     };
-    if let Err(e) = check_inner(t, args, &mut o) {
+    if let Err(e) = check_inner(t, args, enclaves, &mut o) {
         let mut e = e;
         if t.offline {
             e.push_str(" (region marked offline)");
@@ -252,7 +285,7 @@ fn check(t: &Target, args: &Args) -> Outcome {
     o
 }
 
-fn check_inner(t: &Target, args: &Args, o: &mut Outcome) -> Result<(), String> {
+fn check_inner(t: &Target, args: &Args, enclaves: &EnclaveList, o: &mut Outcome) -> Result<(), String> {
     let timeout = Duration::from_secs(args.timeout);
     let addr: SocketAddr = format!("{}:{}", t.ip, t.port)
         .parse()
@@ -293,6 +326,14 @@ fn check_inner(t: &Target, args: &Args, o: &mut Outcome) -> Result<(), String> {
     }
     echeck::verify_measurements(&quote, args.mrenclave.as_ref(), args.mrsigner.as_ref())
         .map_err(|e| format!("measurement: {e}"))?;
+    if args.mrenclave.is_none() {
+        let mr = o.mr_enclave.as_deref().unwrap();
+        match enclaves.get(mr).map(String::as_str) {
+            Some("valid") => {}
+            Some(status) => return Err(format!("enclave {mr} is {status}")),
+            None => return Err(format!("enclave {mr} is not in the acceptable enclave list")),
+        }
+    }
 
     let mut resp = Vec::new();
     match tls.read_to_end(&mut resp) {
