@@ -2,7 +2,7 @@
 //! Intel SGX enclave, and fetch each server's WireGuard public key over a TLS
 //! session bound to that enclave.
 //!
-//! For each server in the list we:
+//! For each server in the public server list we:
 //!  1. open TLS to ip:443 with SNI "WG"; the server answers with a self-signed
 //!     RA-TLS certificate whose extension carries an SGX DCAP quote;
 //!  2. let rustls check the handshake signature against that certificate's key
@@ -30,7 +30,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::Deserialize;
 
-const DEFAULT_LIST: &str = "https://serverlist.vp.net/vpninfo/servers-beta/v6";
+const DEFAULT_LIST: &str = "https://serverlist.vp.net/vpninfo/servers/v6";
 const DEFAULT_ENCLAVES: &str = "https://serverlist.vp.net/vpninfo/enclaves/v1";
 const DEFAULT_SOURCE_REPO: &str = "vpdotnet/vpnetd-sgx";
 const DEFAULT_ENCLAVE_API: &str = "https://vp.net/_rest/VPNET/Enclave/";
@@ -104,10 +104,9 @@ struct Enclave {
 struct EnclaveEntry {
     /// From the enclave list: "valid", "expired", ...
     status: String,
-    /// Source commit, from the enclave API ("" if unknown).
-    commit: String,
-    /// "live", "beta", ... from the enclave API.
-    kind: String,
+    /// Source commit ("" if vp.net names none), from the enclave API. Only
+    /// looked up for enclaves that servers actually run.
+    commit: std::sync::OnceLock<Result<String, String>>,
 }
 
 /// MRENCLAVE (hex, lowercase) -> entry.
@@ -131,8 +130,6 @@ struct ApiResponse {
 struct ApiEnclave {
     #[serde(rename = "Commit")]
     commit: Option<String>,
-    #[serde(rename = "Type")]
-    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -203,7 +200,7 @@ fn main() {
     let (enclaves, builds) = if args.mrenclave.is_some() {
         (EnclaveList::new(), BuildList::new())
     } else {
-        let enclaves = fetch_enclaves(&args.enclaves, &args.enclave_api).unwrap_or_else(|e| {
+        let enclaves = fetch_enclaves(&args.enclaves).unwrap_or_else(|e| {
             eprintln!("error: cannot load enclave list: {e}");
             std::process::exit(2);
         });
@@ -243,7 +240,7 @@ fn main() {
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|(i, _)| *i);
 
-    let mut by_enclave: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut by_enclave: BTreeMap<(String, String, String, String), usize> = BTreeMap::new();
     let mut failed = 0;
     for (_, o) in &results {
         if args.json {
@@ -262,7 +259,12 @@ fn main() {
         }
         if o.ok {
             *by_enclave
-                .entry((o.mr_enclave.clone().unwrap(), o.mr_signer.clone().unwrap()))
+                .entry((
+                    o.mr_enclave.clone().unwrap(),
+                    o.mr_signer.clone().unwrap(),
+                    o.commit.clone().unwrap_or_else(|| "-".into()),
+                    o.build.clone().unwrap_or_else(|| "pinned".into()),
+                ))
                 .or_default() += 1;
         } else {
             failed += 1;
@@ -271,34 +273,15 @@ fn main() {
 
     eprintln!();
     eprintln!("{} verified, {} failed", results.len() - failed, failed);
-    for ((enc, sig), n) in &by_enclave {
-        eprintln!("  {n:>3} server(s) MRENCLAVE={enc} MRSIGNER={sig}");
+    for ((enc, sig, commit, build), n) in &by_enclave {
+        eprintln!(
+            "  {n:>3} server(s) MRENCLAVE={enc} MRSIGNER={sig} commit={commit} release={build}"
+        );
     }
     if by_enclave.len() > 1 {
         eprintln!("warning: servers run different enclave builds");
     }
 
-    // Audit the acceptable enclave list itself: every enclave vp.net accepts
-    // should come from a published reproducible build.
-    if !enclaves.is_empty() {
-        let valid: Vec<_> = enclaves.iter().filter(|(_, e)| e.status == "valid").collect();
-        let built = valid.iter().filter(|(mr, e)| build_matches(&builds, mr, e).is_ok()).count();
-        eprintln!();
-        eprintln!(
-            "enclave list: {} valid, {} matching a reproducible release of {}",
-            valid.len(),
-            built,
-            args.source_repo,
-        );
-        for (mr, e) in &valid {
-            let kind = if e.kind.is_empty() { "?" } else { &e.kind };
-            let commit = if e.commit.is_empty() { "unknown commit" } else { &e.commit };
-            match build_matches(&builds, mr, e) {
-                Ok(tag) => eprintln!("  ok       {mr} {kind:<4} {commit} = {tag}"),
-                Err(why) => eprintln!("  warning  {mr} {kind:<4} {commit}: {why}"),
-            }
-        }
-    }
     std::process::exit(if failed == 0 { 0 } else { 1 });
 }
 
@@ -318,7 +301,7 @@ fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
         .map_err(|e| e.to_string())
 }
 
-fn fetch_enclaves(url: &str, api: &str) -> Result<EnclaveList, String> {
+fn fetch_enclaves(url: &str) -> Result<EnclaveList, String> {
     let list: Vec<Enclave> = fetch_json(url)?;
     if list.is_empty() {
         return Err("no enclaves listed".into());
@@ -327,17 +310,18 @@ fn fetch_enclaves(url: &str, api: &str) -> Result<EnclaveList, String> {
     for e in list {
         let mr = e.mr_enclave.to_lowercase();
         parse_hash(&mr).map_err(|_| format!("malformed mr_enclave {mr:?}"))?;
-        let info = fetch_enclave_info(api, &mr)?;
-        out.insert(
-            mr,
-            EnclaveEntry {
-                status: e.status,
-                commit: info.commit.unwrap_or_default().to_lowercase(),
-                kind: info.kind.unwrap_or_default(),
-            },
-        );
+        out.insert(mr, EnclaveEntry { status: e.status, commit: Default::default() });
     }
     Ok(out)
+}
+
+/// Source commit vp.net names for an enclave ("" if none), looked up once.
+fn enclave_commit(api: &str, mr: &str, e: &EnclaveEntry) -> Result<String, String> {
+    e.commit
+        .get_or_init(|| {
+            fetch_enclave_info(api, mr).map(|i| i.commit.unwrap_or_default().to_lowercase())
+        })
+        .clone()
 }
 
 fn fetch_enclave_info(api: &str, mr: &str) -> Result<ApiEnclave, String> {
@@ -356,17 +340,17 @@ fn fetch_enclave_info(api: &str, mr: &str) -> Result<ApiEnclave, String> {
 }
 
 /// Whether a release reproduces this enclave from the commit vp.net names.
-fn build_matches(builds: &BuildList, mr: &str, e: &EnclaveEntry) -> Result<String, String> {
+fn build_matches(builds: &BuildList, mr: &str, commit: &str) -> Result<String, String> {
     let b = builds
         .get(mr)
         .ok_or_else(|| "no reproducible release build has this MRENCLAVE".to_string())?;
-    if e.commit.is_empty() {
+    if commit.is_empty() {
         return Err(format!("vp.net names no source commit (release {} has it)", b.tag));
     }
-    if b.commit != e.commit {
+    if b.commit != commit {
         return Err(format!(
-            "vp.net says commit {} but release {} was built from {}",
-            e.commit, b.tag, b.commit
+            "vp.net says commit {commit} but release {} was built from {}",
+            b.tag, b.commit
         ));
     }
     Ok(b.tag.clone())
@@ -537,8 +521,9 @@ fn check_inner(
         if e.status != "valid" {
             return Err(format!("enclave {mr} is {}", e.status));
         }
-        o.commit = Some(e.commit.clone()).filter(|c| !c.is_empty());
-        let tag = build_matches(builds, mr, e).map_err(|why| format!("enclave {mr}: {why}"))?;
+        let commit = enclave_commit(&args.enclave_api, mr, e)?;
+        o.commit = Some(commit.clone()).filter(|c| !c.is_empty());
+        let tag = build_matches(builds, mr, &commit).map_err(|why| format!("enclave {mr}: {why}"))?;
         o.build = Some(tag);
     }
 

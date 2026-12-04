@@ -4,7 +4,7 @@ Checks that every vp.net WireGuard server runs a reproducible build of
 [vpnetd-sgx](https://github.com/vpdotnet/vpnetd-sgx) inside an Intel SGX
 enclave, and fetches each server's WireGuard public key from that enclave.
 
-For every server in `https://serverlist.vp.net/vpninfo/servers-beta/v6`:
+For every server in `https://serverlist.vp.net/vpninfo/servers/v6`:
 
 1. Open TLS to `ip:443` with SNI `WG`. The server presents a self-signed
    RA-TLS certificate carrying an SGX DCAP quote. The TLS handshake signature
@@ -20,8 +20,8 @@ For every server in `https://serverlist.vp.net/vpninfo/servers-beta/v6`:
      same MRENCLAVE (`mrenclave.txt`, built by GitHub Actions).
 4. `GET /pubkey` over the same attested TLS session returns the WireGuard key.
 
-It then audits the whole acceptable-enclave list and warns about valid
-enclaves that no release reproduces.
+Only enclaves that servers actually run are checked; other entries of the
+acceptable-enclave list are ignored.
 
 ## Usage
 
