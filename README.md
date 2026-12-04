@@ -4,7 +4,13 @@ Checks that every vp.net WireGuard server runs a reproducible build of
 [vpnetd-sgx](https://github.com/vpdotnet/vpnetd-sgx) inside an Intel SGX
 enclave, and fetches each server's WireGuard public key from that enclave.
 
-For every server in `https://serverlist.vp.net/vpninfo/servers/v6`:
+The server list (`https://serverlist.vp.net/vpninfo/servers/v6`) and the
+enclave list carry a detached RSA signature after the JSON. Both are checked
+against vp.net's list signing key, embedded from
+[`keys/serverlist.pem`](keys/serverlist.pem) (the key the vp.net desktop
+client uses); an unsigned or tampered list is rejected.
+
+Then, for every server in the list:
 
 1. Open TLS to `ip:443` with SNI `WG`. The server presents a self-signed
    RA-TLS certificate carrying an SGX DCAP quote. The TLS handshake signature
@@ -56,4 +62,3 @@ upstream instructions leave open (both change MRENCLAVE):
 ## Not checked
 
 - TCB status / revocation of the platform (would need Intel PCS collateral).
-- The detached signatures that follow the JSON in the vp.net list documents.

@@ -2,6 +2,9 @@
 //! Intel SGX enclave, and fetch each server's WireGuard public key over a TLS
 //! session bound to that enclave.
 //!
+//! The server list and the enclave list are checked against vp.net's list
+//! signing key (keys/serverlist.pem, from the vp.net desktop client).
+//!
 //! For each server in the public server list we:
 //!  1. open TLS to ip:443 with SNI "WG"; the server answers with a self-signed
 //!     RA-TLS certificate whose extension carries an SGX DCAP quote;
@@ -34,6 +37,9 @@ const DEFAULT_LIST: &str = "https://serverlist.vp.net/vpninfo/servers/v6";
 const DEFAULT_ENCLAVES: &str = "https://serverlist.vp.net/vpninfo/enclaves/v1";
 const DEFAULT_SOURCE_REPO: &str = "vpdotnet/vpnetd-sgx";
 const DEFAULT_ENCLAVE_API: &str = "https://vp.net/_rest/VPNET/Enclave/";
+/// RSA key signing vp.net's list documents (the desktop client's
+/// defaultRegionsListPublicKey).
+const LIST_KEY_PEM: &str = include_str!("../keys/serverlist.pem");
 
 #[derive(Parser)]
 #[command(about = "Verify the SGX attestation of vp.net WireGuard servers")]
@@ -285,20 +291,45 @@ fn main() {
     std::process::exit(if failed == 0 { 0 } else { 1 });
 }
 
-/// Fetch a vp.net list document. The body is a JSON value followed by a
-/// detached signature block; only the JSON value is parsed.
+/// Fetch a signed vp.net list document: a JSON value, then (after a blank
+/// line) a base64 RSA PKCS#1 v1.5 SHA-256 signature of the JSON bytes. As in
+/// the vp.net client, the JSON ends at the last '}' or ']' of the body.
 fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
     let body = ureq::get(url)
         .call()
         .map_err(|e| e.to_string())?
         .body_mut()
-        .read_to_string()
+        .read_to_vec()
         .map_err(|e| e.to_string())?;
-    serde_json::Deserializer::from_str(&body)
-        .into_iter()
-        .next()
-        .ok_or("empty document")?
-        .map_err(|e| e.to_string())
+    let json = verify_signed(&body)?;
+    serde_json::from_slice(json).map_err(|e| e.to_string())
+}
+
+/// Check a signed list document and return its JSON part.
+fn verify_signed(body: &[u8]) -> Result<&[u8], String> {
+    use base64::Engine;
+    let close = match body.first() {
+        Some(b'{') => b'}',
+        Some(b'[') => b']',
+        _ => return Err("document does not start with JSON".into()),
+    };
+    let end = body.iter().rposition(|&b| b == close).ok_or("truncated JSON")? + 1;
+    let (json, rest) = body.split_at(end);
+    let sig_b64: Vec<u8> = rest.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+    if sig_b64.is_empty() {
+        return Err("document is not signed".into());
+    }
+    let sig = base64::engine::general_purpose::STANDARD
+        .decode(&sig_b64)
+        .map_err(|e| format!("bad signature encoding: {e}"))?;
+    let key = pem::parse(LIST_KEY_PEM).expect("embedded list key is valid PEM");
+    aws_lc_rs::signature::UnparsedPublicKey::new(
+        &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256,
+        key.contents(),
+    )
+    .verify(json, &sig)
+    .map_err(|_| "invalid signature".to_string())?;
+    Ok(json)
 }
 
 fn fetch_enclaves(url: &str) -> Result<EnclaveList, String> {
