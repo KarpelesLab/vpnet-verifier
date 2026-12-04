@@ -1,0 +1,379 @@
+//! vpnet-verifier: check that every vp.net WireGuard server runs inside an
+//! Intel SGX enclave, and fetch each server's WireGuard public key over a TLS
+//! session bound to that enclave.
+//!
+//! For each server in the list we:
+//!  1. open TLS to ip:443 with SNI "WG"; the server answers with a self-signed
+//!     RA-TLS certificate whose extension carries an SGX DCAP quote;
+//!  2. let rustls check the handshake signature against that certificate's key
+//!     (so the peer really holds the key the quote vouches for);
+//!  3. verify the quote offline with `echeck` (report data = SHA-256 of the
+//!     certificate key, quote signature, PCK chain up to Intel's SGX root CA).
+//!     No request is sent to Intel, so the caller's IP is not exposed;
+//!  4. send `GET /pubkey` on that same session to read the WireGuard key.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clap::Parser;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde::Deserialize;
+
+const DEFAULT_LIST: &str = "https://serverlist.vp.net/vpninfo/servers-beta/v6";
+
+#[derive(Parser)]
+#[command(about = "Verify the SGX attestation of vp.net WireGuard servers")]
+struct Args {
+    /// Server list URL
+    #[arg(long, default_value = DEFAULT_LIST)]
+    list: String,
+    /// Expected MRENCLAVE (64 hex chars); servers with another value fail
+    #[arg(long, value_parser = parse_hash)]
+    mrenclave: Option<[u8; 32]>,
+    /// Expected MRSIGNER (64 hex chars); servers with another value fail
+    #[arg(long, value_parser = parse_hash)]
+    mrsigner: Option<[u8; 32]>,
+    /// Only check regions whose id, name or country contains this text
+    #[arg(long)]
+    filter: Option<String>,
+    /// Parallel connections
+    #[arg(long, default_value_t = 8)]
+    jobs: usize,
+    /// Timeout per server, in seconds
+    #[arg(long, default_value_t = 10)]
+    timeout: u64,
+    /// Print results as JSON lines
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_hash(s: &str) -> Result<[u8; 32], String> {
+    let v = hex::decode(s).map_err(|e| e.to_string())?;
+    v.try_into().map_err(|_| "expected 32 bytes (64 hex chars)".into())
+}
+
+#[derive(Deserialize)]
+struct ServerList {
+    regions: Vec<Region>,
+}
+
+#[derive(Deserialize)]
+struct Region {
+    id: String,
+    name: String,
+    country: String,
+    #[serde(default)]
+    offline: bool,
+    #[serde(default)]
+    tech: Option<String>,
+    servers: BTreeMap<String, Vec<Server>>,
+}
+
+#[derive(Deserialize, Clone)]
+struct Server {
+    ip: String,
+    #[serde(default)]
+    port: Option<u16>,
+    cn: String,
+}
+
+struct Target {
+    region: String,
+    country: String,
+    tech: String,
+    offline: bool,
+    ip: String,
+    port: u16,
+    cn: String,
+}
+
+#[derive(serde::Serialize)]
+struct Outcome {
+    region: String,
+    country: String,
+    ip: String,
+    port: u16,
+    ok: bool,
+    error: Option<String>,
+    mr_enclave: Option<String>,
+    mr_signer: Option<String>,
+    isv_prod_id: Option<u16>,
+    isv_svn: Option<u16>,
+    wg_pubkey: Option<String>,
+}
+
+fn main() {
+    let args = Args::parse();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let targets = match fetch_targets(&args) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot load server list: {e}");
+            std::process::exit(2);
+        }
+    };
+    if targets.is_empty() {
+        eprintln!("error: no WireGuard servers in the list");
+        std::process::exit(2);
+    }
+    eprintln!("checking {} servers...", targets.len());
+
+    let queue = Mutex::new(targets.into_iter().enumerate().collect::<Vec<_>>());
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..args.jobs.max(1) {
+            s.spawn(|| {
+                loop {
+                    let Some((i, t)) = queue.lock().unwrap().pop() else { break };
+                    let o = check(&t, &args);
+                    results.lock().unwrap().push((i, o));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|(i, _)| *i);
+
+    let mut by_enclave: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut failed = 0;
+    for (_, o) in &results {
+        if args.json {
+            println!("{}", serde_json::to_string(o).unwrap());
+        } else if o.ok {
+            println!(
+                "OK    {:<28} {:<16} wg={} mrenclave={} isvsvn={}",
+                o.region,
+                o.ip,
+                o.wg_pubkey.as_deref().unwrap_or("?"),
+                o.mr_enclave.as_deref().unwrap_or("?"),
+                o.isv_svn.unwrap_or(0),
+            );
+        } else {
+            println!("FAIL  {:<28} {:<16} {}", o.region, o.ip, o.error.as_deref().unwrap_or(""));
+        }
+        if o.ok {
+            *by_enclave
+                .entry((o.mr_enclave.clone().unwrap(), o.mr_signer.clone().unwrap()))
+                .or_default() += 1;
+        } else {
+            failed += 1;
+        }
+    }
+
+    eprintln!();
+    eprintln!("{} verified, {} failed", results.len() - failed, failed);
+    for ((enc, sig), n) in &by_enclave {
+        eprintln!("  {n:>3} server(s) MRENCLAVE={enc} MRSIGNER={sig}");
+    }
+    if by_enclave.len() > 1 {
+        eprintln!("warning: servers run different enclave builds");
+    }
+    if args.mrenclave.is_none() && args.mrsigner.is_none() {
+        eprintln!(
+            "note: no --mrenclave/--mrsigner given; the quotes are genuine SGX, \
+             but compare the measurements above with a reproducible build of the enclave"
+        );
+    }
+    std::process::exit(if failed == 0 { 0 } else { 1 });
+}
+
+fn fetch_targets(args: &Args) -> Result<Vec<Target>, String> {
+    let body = ureq::get(&args.list)
+        .call()
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    // The body is a JSON document followed by a detached signature block;
+    // read only the first JSON value.
+    let list: ServerList = serde_json::Deserializer::from_str(&body)
+        .into_iter()
+        .next()
+        .ok_or("empty server list")?
+        .map_err(|e| e.to_string())?;
+
+    let filter = args.filter.as_ref().map(|f| f.to_lowercase());
+    let mut out = Vec::new();
+    for r in list.regions {
+        if let Some(f) = &filter {
+            let hay = format!("{} {} {}", r.id, r.name, r.country).to_lowercase();
+            if !hay.contains(f) {
+                continue;
+            }
+        }
+        for s in r.servers.get("wg").into_iter().flatten() {
+            out.push(Target {
+                region: r.name.clone(),
+                country: r.country.clone(),
+                tech: r.tech.clone().unwrap_or_default(),
+                offline: r.offline,
+                ip: s.ip.clone(),
+                port: s.port.unwrap_or(443),
+                cn: s.cn.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn check(t: &Target, args: &Args) -> Outcome {
+    let mut o = Outcome {
+        region: t.region.clone(),
+        country: t.country.clone(),
+        ip: t.ip.clone(),
+        port: t.port,
+        ok: false,
+        error: None,
+        mr_enclave: None,
+        mr_signer: None,
+        isv_prod_id: None,
+        isv_svn: None,
+        wg_pubkey: None,
+    };
+    if let Err(e) = check_inner(t, args, &mut o) {
+        let mut e = e;
+        if t.offline {
+            e.push_str(" (region marked offline)");
+        }
+        if !t.tech.is_empty() && t.tech != "sgx" {
+            e.push_str(&format!(" (region tech: {})", t.tech));
+        }
+        o.error = Some(e);
+    } else {
+        o.ok = true;
+    }
+    o
+}
+
+fn check_inner(t: &Target, args: &Args, o: &mut Outcome) -> Result<(), String> {
+    let timeout = Duration::from_secs(args.timeout);
+    let addr: SocketAddr = format!("{}:{}", t.ip, t.port)
+        .parse()
+        .or_else(|_| format!("[{}]:{}", t.ip, t.port).parse())
+        .map_err(|e| format!("bad address: {e}"))?;
+    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect: {e}"))?;
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
+
+    let verifier = Arc::new(CaptureVerifier::new());
+    let config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_no_client_auth();
+    let name = ServerName::try_from(t.cn.clone()).map_err(|e| format!("bad cn {:?}: {e}", t.cn))?;
+    let conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+    // Request /pubkey. Writing drives the handshake, during which rustls
+    // checks the server's signature with the key of the certificate captured
+    // below. The response is only read after the quote is verified.
+    let req = format!("GET /pubkey HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", t.cn);
+    tls.write_all(req.as_bytes()).map_err(|e| format!("tls: {e}"))?;
+    tls.flush().map_err(|e| format!("tls: {e}"))?;
+
+    let cert = verifier.cert.lock().unwrap().clone().ok_or("no certificate received")?;
+    let cert_pem = pem::encode(&pem::Pem::new("CERTIFICATE", cert));
+    let quote = echeck::extract_quote(cert_pem.as_bytes()).map_err(|e| format!("no SGX quote: {e}"))?;
+    let body = &quote.report_body;
+    o.mr_enclave = Some(hex::encode(body.mr_enclave));
+    o.mr_signer = Some(hex::encode(body.mr_signer));
+    o.isv_prod_id = Some(body.isv_prod_id);
+    o.isv_svn = Some(body.isv_svn);
+
+    echeck::verify_quote(cert_pem.as_bytes(), &quote).map_err(|e| format!("attestation: {e}"))?;
+    if body.attributes[0] & 0x02 != 0 {
+        return Err("attestation: enclave runs in DEBUG mode".into());
+    }
+    echeck::verify_measurements(&quote, args.mrenclave.as_ref(), args.mrsigner.as_ref())
+        .map_err(|e| format!("measurement: {e}"))?;
+
+    let mut resp = Vec::new();
+    match tls.read_to_end(&mut resp) {
+        Ok(_) => {}
+        // Some servers close without close_notify; keep what we got.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !resp.is_empty() => {}
+        Err(e) => return Err(format!("reading /pubkey: {e}")),
+    }
+    o.wg_pubkey = Some(parse_pubkey(&resp)?);
+    Ok(())
+}
+
+fn parse_pubkey(resp: &[u8]) -> Result<String, String> {
+    let text = std::str::from_utf8(resp).map_err(|_| "/pubkey: non-UTF-8 response")?;
+    let (head, body) = text.split_once("\r\n\r\n").ok_or("/pubkey: malformed HTTP response")?;
+    let status = head.lines().next().unwrap_or("");
+    if status.split_whitespace().nth(1) != Some("200") {
+        return Err(format!("/pubkey: {status}"));
+    }
+    if head.lines().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:")) {
+        return Err("/pubkey: unexpected chunked response".into());
+    }
+    let key = body.trim();
+    // A WireGuard key is 32 bytes: 44 base64 chars ending in '='.
+    let valid = key.len() == 44
+        && key.ends_with('=')
+        && key[..43].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+    if !valid {
+        return Err(format!("/pubkey: not a WireGuard key: {key:?}"));
+    }
+    Ok(key.to_string())
+}
+
+/// Accepts any certificate chain but keeps the end-entity certificate, so we
+/// can check its SGX quote ourselves. Handshake signatures are still verified
+/// against that certificate's public key.
+#[derive(Debug)]
+struct CaptureVerifier {
+    cert: Mutex<Option<Vec<u8>>>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl CaptureVerifier {
+    fn new() -> Self {
+        let provider = CryptoProvider::get_default().expect("crypto provider installed");
+        Self { cert: Mutex::new(None), algs: provider.signature_verification_algorithms }
+    }
+}
+
+impl ServerCertVerifier for CaptureVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        *self.cert.lock().unwrap() = Some(end_entity.to_vec());
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
